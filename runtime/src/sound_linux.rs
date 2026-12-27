@@ -17,7 +17,9 @@ impl Drop for Out { fn drop(&mut self) { unsafe { (self.a.snd_pcm_close)(self.h)
 impl Out {
     /// Starts with `fill` silent frames queued.
     pub unsafe fn open(fill: u32) -> Result<Out, String> {
-        let a = Alsa::get()?; let mut h = std::ptr::null_mut(); ok(a, "the default device", (a.snd_pcm_open)(&mut h, c"default".as_ptr(), 0, 1 /* never wait */))?; let mut o = Out { a, h, size: 0 };
+        let a = Alsa::get()?; let mut h = std::ptr::null_mut(); let mut open = |n: &std::ffi::CStr| (a.snd_pcm_open)(&mut h, n.as_ptr(), 0, 1 /* never wait */);
+        // Some systems have the sound server's plugin without making it the default.
+        let r = open(c"default"); if r < 0 && open(c"pipewire") < 0 && open(c"pulse") < 0 { ok(a, "the default device", r)?; } let mut o = Out { a, h, size: 0 };
         let mut p = std::ptr::null_mut(); ok(a, "hw_params_malloc", (a.snd_pcm_hw_params_malloc)(&mut p))?; let r = o.setup(p); (a.snd_pcm_hw_params_free)(p); r?;
         o.write(&vec![[0.0; 2]; fill as usize])?; Ok(o)
     }

@@ -25,6 +25,8 @@ their owners.
 - 4 GB of free RAM (the game uses about 0.9 GB while playing and up to 2.1 GB for a moment while it starts).
 - On Linux, libraries that desktops already have: `libX11`, `libGL`, `libasound` (with the PipeWire or PulseAudio plugin for ALSA), `cairo`,
   `pango`, `gdk-pixbuf`, and `zenity` or `kdialog` to choose the game folder.
+  Drawing without the graphics card (`llvmpipe`, as in most virtual machines) does not work well. In WSL, keep the game files on the
+  Linux disk and set `GALLIUM_DRIVER=d3d12 MESA_GL_VERSION_OVERRIDE=4.5 MESA_GLSL_VERSION_OVERRIDE=450`.
 - About 500 MB of free disk space, besides the game files.
 - Your dump of the game, version **1.0.22** (base game and update merged), extracted.
 

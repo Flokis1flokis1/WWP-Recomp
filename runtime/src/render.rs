@@ -86,7 +86,8 @@ unsafe extern "system" fn dbg(_: u32, t: u32, _: u32, sev: u32, _: i32, m: *cons
 
 impl Renderer {
     pub unsafe fn new(mem: Mem) -> Result<Renderer, String> {
-        let win = gl::Window::open(1280, 720)?; log!("gl: {}", std::ffi::CStr::from_ptr(gl::GetString(0x1F01)).to_string_lossy());
+        let win = gl::Window::open(1280, 720)?; let name = std::ffi::CStr::from_ptr(gl::GetString(0x1F01)).to_string_lossy(); log!("gl: {name}");
+        if name.contains("llvmpipe") { log!("gl: this is drawing without the graphics card: slow, without thin lines, and it may crash; install the card's driver") }
         if std::env::var_os("GC_GLDEBUG").is_some() { gl::Enable(0x92E0); gl::Enable(0x8242); gl::DebugMessageCallback(dbg, std::ptr::null()) }
         let (mut buf, mut fbo, mut vao, mut white) = (0, 0, 0, 0); gl::CreateBuffers(1, &mut buf); gl::NamedBufferStorage(buf, RING as isize, std::ptr::null(), 0xC2); let ring = gl::MapNamedBufferRange(buf, 0, RING as isize, 0xC2); if ring.is_null() { return Err("no persistent buffer".into()) }
         gl::CreateFramebuffers(1, &mut fbo); gl::CreateVertexArrays(1, &mut vao); gl::BindVertexArray(vao); gl::BindBuffer(0x8893, buf); gl::PixelStorei(0x0CF5, 1); gl::PixelStorei(0x0D05, 1);
@@ -189,14 +190,19 @@ impl Renderer {
         if let Some(p) = self.same.get(&id) { let mut p = Prog::clone(p);
             for c in &mut p.consts { if let Some(i) = p.code.iter().position(|x| x.0 == c.0 / 14) { c.1 = v[i].data + v[i].co as u64 } } for (x, s) in p.code.iter_mut().zip(v) { x.1 = s.data }
             return (Rc::new(p), false) }
-        let p = gl::CreateProgram(); let mut r = Prog { gl: p, ..Default::default() }; let mut ok = true;
+        let p = gl::CreateProgram(); let mut r = Prog { gl: p, ..Default::default() }; let mut ok = true; let mut all = Vec::new();
         for Stage { data, co, code, k } in v { let (data, cl) = (*data, k.len());
             let s = match code.get(0x30..).ok_or("no code".to_string()).and_then(|d| shader::translate(d, k)) { Ok(s) => s, Err(e) => { self.warn(format!("shader {data:#x}: {e}")); ok = false; continue } };
             if !s.unknown.is_empty() { self.warn(format!("shader {data:#x} {:?}: not translated {:?}", s.stage, s.unknown)) }
+            all.push((data, *co, cl, s))
+        }
+        let mut order: Vec<usize> = (0..all.len()).collect(); order.sort_by_key(|i| match all[*i].3.stage { shader::Stage::Vertex => 0, shader::Stage::Geometry => 1, _ => 2 });
+        for w in order.windows(2) { let wanted = all[w[1]].3.inputs.clone(); all[w[0]].3.provide(&wanted) }
+        for (data, co, cl, s) in all {
             let (st, ty) = match s.stage { shader::Stage::Vertex => (0, 0x8B31), shader::Stage::Geometry => (1, 0x8DD9), _ => (2, 0x8B30) };
             if s.global { r.global.push(st) } r.lines |= st == 1; r.code.push((st, data));
             if st == 0 { for i in &s.inputs { r.inputs |= 1 << i } }
-            for (i, n) in &s.cbufs { if *i == 1 { r.consts.push((st * 14 + 1, data + *co as u64, cl)) } r.ubo.push((st * 14 + i, n.div_ceil(4).max(1) * 16)) }
+            for (i, n) in &s.cbufs { if *i == 1 { r.consts.push((st * 14 + 1, data + co as u64, cl)) } r.ubo.push((st * 14 + i, n.div_ceil(4).max(1) * 16)) }
             for (k, i) in s.textures.iter().enumerate() { r.tex.push((st * 16 + k as u32, st << 16 | i, s.arrays.contains(i))) }
             let src = s.glsl.replace("INPUT_PRIMITIVE", "lines"); if let Some(d) = std::env::var_os("GC_GLSL") { let _ = std::fs::create_dir_all(&d); let _ = std::fs::write(Path::new(&d).join(format!("{data:x}_{st}.glsl")), &src); }
             let g = gl::CreateShader(ty); let q = src.as_ptr(); let l = src.len() as i32; gl::ShaderSource(g, 1, &q, &l); gl::CompileShader(g); let mut v = 0; gl::GetShaderiv(g, 0x8B81, &mut v);

@@ -19,7 +19,7 @@ library! { X: "libX11.so.6", "libX11.so";
 impl Default for VisualInfo { fn default() -> Self { VisualInfo { visual: std::ptr::null_mut(), id: 0, screen: 0, depth: 0, rest: [0; 5] } } }
 #[repr(C)] #[derive(Default)] pub struct Attributes { back: [u64; 4], gravity: [i32; 3], planes: u64, pixel: u64, save_under: i32, events: i64, mask: i64, override_: i32, colormap: Id, cursor: Id }
 
-pub const KEY_PRESS: i32 = 2; pub const KEY_RELEASE: i32 = 3; pub const PRESS: i32 = 4; pub const RELEASE: i32 = 5; pub const MOTION: i32 = 6; pub const FOCUS_IN: i32 = 9; pub const FOCUS_OUT: i32 = 10; pub const EXPOSE: i32 = 12; pub const CONFIGURE: i32 = 22; pub const MESSAGE: i32 = 33;
+pub const KEY_PRESS: i32 = 2; pub const KEY_RELEASE: i32 = 3; pub const PRESS: i32 = 4; pub const RELEASE: i32 = 5; pub const MOTION: i32 = 6; pub const FOCUS_IN: i32 = 9; pub const FOCUS_OUT: i32 = 10; pub const EXPOSE: i32 = 12; pub const CONFIGURE: i32 = 22; pub const DESTROY: i32 = 17; pub const MESSAGE: i32 = 33;
 /// 32-bit field at a byte offset of an event.
 pub fn field(e: &Event, at: usize) -> i32 { (e[at / 8] >> (at % 8 * 8)) as i32 }
 pub fn kind(e: &Event) -> i32 { field(e, 0) }

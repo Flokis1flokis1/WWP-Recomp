@@ -31,6 +31,7 @@ impl Window {
         x11::KEY_PRESS => { let k = self.x.key(e); if k == 0x7A || k == 0x0D && x11::field(e, 80) & 8 != 0 /* Alt */ { if !self.held.replace(true) { self.toggle() } } }
         x11::KEY_RELEASE => if matches!(self.x.key(e), 0x7A | 0x0D) { self.held.set(false) },
         x11::CONFIGURE => self.size.set((x11::field(e, 56), x11::field(e, 60))),
+        x11::DESTROY => { log!("window gone"); sys::quit(0) }
         x11::MESSAGE if self.x.closes(e) => { log!("window closed"); sys::quit(0) } _ => {} } }
     pub unsafe fn pump(&self) { while self.x.pending() { self.event(&self.x.next()) } }
     pub unsafe fn size(&self) -> (i32, i32) { self.size.get() }
