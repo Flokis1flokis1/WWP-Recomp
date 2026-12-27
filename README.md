@@ -28,7 +28,8 @@ their owners.
 
 ## Getting started
 
-1. Get `WWP Recomp.exe` (see [Building](#building)) and put it in a folder of its own where you can write, not in Program Files.
+1. Download `WWP-Recomp.zip` from [Releases](../../releases) (or [build it](#building)) and extract it to a folder where you can write, not
+   Program Files. The program is not signed, so Windows may show a SmartScreen warning.
 2. Put your extracted game in a folder named `game` beside it, or anywhere else and choose it in the program:
 
        game/
