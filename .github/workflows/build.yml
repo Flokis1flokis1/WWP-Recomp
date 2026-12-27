@@ -1,6 +1,7 @@
 name: Build
 on:
   push:
+    branches: [main]
   pull_request:
   workflow_dispatch:
 permissions:
@@ -17,58 +18,3 @@ jobs:
         run: cargo test --workspace --locked
       - name: Build
         run: cargo build --release --locked -p wwp-recomp
-  linux:
-    # An old release on purpose: the program runs on this version of glibc and on newer ones.
-    runs-on: ubuntu-22.04
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v5
-      - name: Install what the tests with a window use
-        run: |
-          rustup toolchain install stable --profile minimal; rustup default stable
-          sudo apt-get update -q; sudo apt-get install -qy xvfb openbox xdotool x11-apps imagemagick mesa-utils libgl1-mesa-dri libpangocairo-1.0-0 libgdk-pixbuf-2.0-0 libasound2 libasound2-plugins pulseaudio fonts-noto-core python3-evdev
-          printf 'pcm.!default { type pulse }\nctl.!default { type pulse }\n' > ~/.asoundrc
-          echo 'KERNEL=="event*", MODE="0666"' | sudo tee /etc/udev/rules.d/99-test.rules; sudo udevadm control --reload || true
-          sudo modprobe uinput || true; sudo chmod 666 /dev/uinput || true
-      - name: Test
-        run: cargo test --workspace --locked --no-fail-fast
-      - name: Test window, keyboard and full screen
-        if: ${{ !cancelled() }}
-        timeout-minutes: 4
-        run: |
-          cat > /tmp/desktop.sh <<'X'
-          openbox & sleep 1; exec "$@"
-          X
-          xvfb-run -a -s "-screen 0 1280x800x24" bash /tmp/desktop.sh cargo test --locked -p wwp-recomp -- --ignored --test-threads 1 window_keys
-      - name: Build
-        if: ${{ !cancelled() }}
-        timeout-minutes: 4
-        run: cargo build --release --locked -p wwp-recomp
-      - name: Launcher
-        if: ${{ !cancelled() }}
-        timeout-minutes: 4
-        run: |
-          mkdir -p out/app out/pages; cp target/release/wwp-recomp out/app/; cd out/app
-          GC_PAGES=../pages ./wwp-recomp
-          cat > /tmp/drive.sh <<'X'
-          ./wwp-recomp & P=$!; sleep 3; W=$(xdotool search --onlyvisible --class wwp-recomp | head -1); xdotool getwindowname $W; import -window root ../pages/live-0.png
-          at() { xdotool mousemove --window $W $1 $2; sleep 0.3; xdotool click 1; sleep 0.7; }
-          at 116 213; import -window root ../pages/live-sound.png
-          at 860 273; xdotool key ctrl+a; for i in 1 2 3 4 5 6; do xdotool key BackSpace; done; xdotool type 'Ana Z'; xdotool key Return; sleep 0.5; import -window root ../pages/live-name.png
-          at 116 261; at 460 123; import -window root ../pages/live-key.png; xdotool key F5; sleep 0.5; import -window root ../pages/live-bound.png
-          ./wwp-recomp; echo "second launcher left with $?"
-          xdotool windowclose $W || true; sleep 1; kill -0 $P 2>/dev/null && { xdotool key alt+F4; sleep 1; }; cat settings.txt
-          grep -q 'name = Ana Z' settings.txt && grep -q '74:0' settings.txt
-          X
-          xvfb-run -a -s "-screen 0 1280x800x24" bash /tmp/desktop.sh bash /tmp/drive.sh
-          ldd wwp-recomp; ls -l
-      - name: Test sound and gamepad
-        if: ${{ !cancelled() }}
-        timeout-minutes: 4
-        run: |
-          timeout 40 cargo test --locked -p wwp-recomp -- --ignored --nocapture a_gamepad
-          timeout 20 pulseaudio --start --exit-idle-time=-1 < /dev/null > /dev/null 2>&1; echo started; timeout 10 pactl load-module module-null-sink; timeout 10 pactl info | grep Sink
-          timeout 40 cargo test --locked -p wwp-recomp -- --ignored --nocapture the_queue || { pulseaudio --kill; exit 1; }; pulseaudio --kill
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with: { name: linux, path: out, retention-days: 5 }

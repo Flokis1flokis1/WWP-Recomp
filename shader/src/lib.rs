@@ -8,14 +8,6 @@ pub enum Stage { Vertex, Geometry, Fragment }
 pub struct Shader { pub stage: Stage, pub glsl: String, pub cbufs: BTreeMap<u32, u32>, pub textures: BTreeSet<u32>, /// Textures sampled as 2D arrays.
     pub arrays: BTreeSet<u32>, pub unknown: Vec<String>, pub inputs: BTreeSet<u32>, pub outputs: BTreeSet<u32>, /// Reads storage buffers through driver descriptors in c0.
     pub global: bool }
-impl Shader {
-    /// Adds outputs the next stage reads and this one never writes. The console gives (0, 0, 0, 1); Mesa refuses to link such a pair.
-    pub fn provide(&mut self, wanted: &BTreeSet<u32>) {
-        for i in wanted { if self.stage == Stage::Fragment || !self.outputs.insert(*i) { continue }
-            let decl: String = (0..4).map(|k| format!("layout(location = {i}, component = {k}) out float o{i}_{};\n", ["x", "y", "z", "w"][k])).collect();
-            self.glsl = self.glsl.replacen("void main() {\n", &format!("{decl}void main() {{\n"), 1).replacen("  gl_Position = vec4(0, 0, 0, 1);\n", &format!("  gl_Position = vec4(0, 0, 0, 1);\n  o{i}_x = 0.0; o{i}_y = 0.0; o{i}_z = 0.0; o{i}_w = 1.0;\n"), 1) }
-    }
-}
 
 struct Gen<'a> { code: &'a [u8], consts: &'a [u8], stage: Stage, sph: [u32; 20], cbufs: BTreeMap<u32, u32>, tex: BTreeSet<u32>, tex_type: BTreeMap<u32, &'static str>, unknown: Vec<String>, ins: BTreeSet<u32>, outs: BTreeSet<u32>, regs: BTreeSet<u32>, body: String, global: bool }
 
@@ -334,8 +326,6 @@ fn lit(b: u32) -> String { let f = f32::from_bits(b); if f.is_finite() && (f == 
     #[test] fn global_load() { let s = translate(&build(1, &[], &[0xeed5_a000_0107_0808, EXIT]), &[]).unwrap(); assert!(s.global && s.unknown.is_empty(), "{:?}", s.unknown); assert!(s.glsl.contains("uint o = r8 + 16u; uint v0 = vldg(o + 0u); uint v1 = vldg(o + 4u); r8 = v0; r9 = v1;"), "{}", s.glsl) }
     #[test] fn logic_sets_a_predicate() { let s = translate(&build(1, &[], &[0x3840_3000_0027_0cff, 0x5c47_0000_0017_0002, EXIT]), &[]).unwrap(); assert!(s.unknown.is_empty(), "{:?}", s.unknown);
         assert!(s.glsl.contains("{ uint v = r12 & 2u;  p0 = (v != 0u); }"), "{}", s.glsl); assert!(s.glsl.contains("r2 = r0 & r1;"), "{}", s.glsl) }
-    #[test] fn missing_outputs_are_added_once() { let mut s = translate(&build(1, &[], &[EXIT]), &[]).unwrap(); s.provide(&BTreeSet::from([2])); s.provide(&BTreeSet::from([2]));
-        assert_eq!(s.glsl.matches("layout(location = 2, component = 3) out float o2_w;").count(), 1, "{}", s.glsl); assert_eq!(s.glsl.matches("o2_w = 1.0;").count(), 1); assert!(s.glsl.find("out float o2_w").unwrap() < s.glsl.find("void main").unwrap()) }
     #[test] fn unknown_is_reported() { assert_eq!(translate(&build(1, &[], &[0xffff_0380_2007_0007, EXIT]), &[]).unwrap().unknown.len(), 1) }
     #[test] fn truncated_is_an_error() { assert!(translate(&[0; 16], &[]).is_err()) }
 }

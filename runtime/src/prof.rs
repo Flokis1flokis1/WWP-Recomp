@@ -1,12 +1,11 @@
 //! Sampling profiler for one guest thread (GC_PROF=<number>): prints the hottest guest functions/addresses.
 use crate::{log, place};
 use std::collections::HashMap;
-#[cfg(windows)] #[link(name = "kernel32")]
+#[link(name = "kernel32")]
 extern "system" { fn OpenThread(a: u32, i: i32, id: u32) -> usize; fn GetCurrentThreadId() -> u32; fn SuspendThread(h: usize) -> u32; fn ResumeThread(h: usize) -> u32; fn GetThreadContext(h: usize, c: *mut u8) -> i32; }
-#[cfg(windows)] #[repr(align(16))] struct Buf([u8; 1232]);
+#[repr(align(16))] struct Buf([u8; 1232]);
 pub fn thread() -> usize { static T: std::sync::OnceLock<usize> = std::sync::OnceLock::new(); *T.get_or_init(|| std::env::var("GC_PROF").ok().and_then(|v| v.parse().ok()).unwrap_or(usize::MAX)) }
-#[cfg(not(windows))] pub fn start() { if thread() != usize::MAX { log!("GC_PROF only works on Windows; on Linux, use perf") } let _ = (HashMap::<u64, u32>::new(), place, crate::guest_pc, crate::kernel::current_of); }
-#[cfg(windows)] pub fn start() {
+pub fn start() {
     if std::env::var_os("GC_PROF").is_none() { return }
     let id = unsafe { GetCurrentThreadId() };
     std::thread::spawn(move || unsafe {

@@ -1,5 +1,5 @@
 //! Replacements for SDK service functions, looked up by symbol name.
-use crate::{kernel, log, place, sys::{self, unix, SysTime}, world};
+use crate::{kernel, log, place, world};
 use a64::Ctx;
 use std::{collections::HashMap, fs::{self, File}, io::{Read, Seek, SeekFrom, Write}, path::PathBuf, sync::Mutex};
 pub type Hle = unsafe fn(&mut Ctx);
@@ -47,18 +47,24 @@ unsafe fn set_size(c: &mut Ctx) { let r = with(c.x[0], |f| f.set_len(c.x[1]).is_
 unsafe fn create_file(c: &mut Ctx) { let p = cs(c.x[0]); c.x[0] = match resolve_w(&p) { None => NOT_FOUND, Some(q) if q.exists() => EXISTS, Some(q) => match File::create(q).and_then(|f| f.set_len(c.x[1])) { Ok(_) => 0, Err(_) => NOT_FOUND } } }
 unsafe fn create_dir(c: &mut Ctx) { c.x[0] = match resolve_w(&cs(c.x[0])) { None => NOT_FOUND, Some(q) if q.exists() => EXISTS, Some(q) => if fs::create_dir(q).is_ok() { 0 } else { NOT_FOUND } } }
 unsafe fn entry_type(c: &mut Ctx) { let q = resolve(&cs(c.x[1])).filter(|p| p.exists()); c.x[0] = match q { None => NOT_FOUND, Some(q) => { w32(c.x[0], q.is_file() as u32); 0 } } }
-unsafe fn open_dir(c: &mut Ctx) { let mode = c.x[2]; let v = resolve(&cs(c.x[1])).and_then(|p| fs::read_dir(p).ok()).map(|d| d.flatten().filter_map(|e| { let m = e.metadata().ok()?; (mode & if m.is_dir() { 1 } else { 2 } != 0).then(|| (e.file_name().to_string_lossy().into_owned(), m.is_file(), m.len())) }).collect::<Vec<_>>()).map(|mut v| { v.sort_by_key(|e| e.0.to_uppercase()); v });
+unsafe fn open_dir(c: &mut Ctx) { let mode = c.x[2]; let v = resolve(&cs(c.x[1])).and_then(|p| fs::read_dir(p).ok()).map(|d| d.flatten().filter_map(|e| { let m = e.metadata().ok()?; (mode & if m.is_dir() { 1 } else { 2 } != 0).then(|| (e.file_name().to_string_lossy().into_owned(), m.is_file(), m.len())) }).collect::<Vec<_>>());
     c.x[0] = match v { None => NOT_FOUND, Some(v) => { let mut g = FS.lock().unwrap(); g.dirs.push(v); w64(c.x[0], g.dirs.len() as u64); 0 } } }
 unsafe fn dir_count(c: &mut Ctx) { let n = FS.lock().unwrap().dirs.get((c.x[1] as usize).wrapping_sub(1)).map_or(0, |d| d.len()); w64(c.x[0], n as u64); c.x[0] = 0 }
 unsafe fn read_dir(c: &mut Ctx) { let mut g = FS.lock().unwrap(); let mut n = 0; if let Some(d) = g.dirs.get_mut((c.x[2] as usize).wrapping_sub(1)) { while n < c.x[3] && !d.is_empty() { let e = d.remove(0); let p = (c.x[1] + n * 0x310) as *mut u8; std::ptr::write_bytes(p, 0, 0x310);
         let b = e.0.as_bytes(); std::ptr::copy_nonoverlapping(b.as_ptr(), p, b.len().min(0x300)); *p.add(0x304) = e.1 as u8; *(p.add(0x308) as *mut u64) = e.2; n += 1 } } w64(c.x[0], n); c.x[0] = 0 }
 
 unsafe fn now(c: &mut Ctx) { w64(c.x[0], std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()); c.x[0] = 0 }
+/// SYSTEMTIME: year, month, weekday (0 = Sunday), day, hour, minute, second, ms.
+type SysTime = [u16; 8];
+#[link(name = "kernel32")] extern "system" { fn FileTimeToSystemTime(f: *const u64, s: *mut SysTime) -> i32; fn SystemTimeToFileTime(s: *const SysTime, f: *mut u64) -> i32; fn SystemTimeToTzSpecificLocalTime(z: *const u8, u: *const SysTime, l: *mut SysTime) -> i32; }
+const UNIX: u64 = 11_644_473_600; // seconds from 1601 to 1970
+fn utc(t: i64) -> SysTime { let f = (t.max(0) as u64).min(1 << 35).wrapping_add(UNIX) * 10_000_000; let mut s = [0; 8]; unsafe { FileTimeToSystemTime(&f, &mut s) }; s }
+fn unix(s: &SysTime) -> i64 { let mut f = 0; unsafe { SystemTimeToFileTime(s, &mut f) }; (f / 10_000_000) as i64 - UNIX as i64 }
 /// nn::time::CalendarTime: i16 year, then month, day, hour, minute, second as i8.
 fn calendar(s: &SysTime) -> [u8; 8] { let y = s[0].to_le_bytes(); [y[0], y[1], s[1] as u8, s[3] as u8, s[4] as u8, s[5] as u8, s[6] as u8, 0] }
 /// PosixTime -> the PC's local time. CalendarAdditionalInfo (may be null): weekday, day of the year, zone name[8], DST, UTC offset.
 unsafe fn to_calendar(c: &mut Ctx) {
-    let t = (*(c.x[2] as *const i64)).clamp(0, 1 << 35); let l = sys::local(t);
+    let t = (*(c.x[2] as *const i64)).clamp(0, 1 << 35); let u = utc(t); let mut l = u; SystemTimeToTzSpecificLocalTime(std::ptr::null(), &u, &mut l);
     *(c.x[0] as *mut [u8; 8]) = calendar(&l);
     if c.x[1] != 0 { let i = c.x[1]; std::ptr::write_bytes(i as *mut u8, 0, 24); w32(i, l[2] as u32); w32(i + 4, ((unix(&l) - unix(&[l[0], 1, 0, 1, 0, 0, 0, 0])) / 86400) as u32); *((i + 8) as *mut [u8; 3]) = *b"LOC"; w32(i + 20, (unix(&l) - t) as i32 as u32) }
     c.x[0] = 0
@@ -69,7 +75,7 @@ unsafe fn version(c: &mut Ctx) { std::ptr::copy_nonoverlapping(b"1.0.22\0\0\0\0\
 unsafe fn abort_impl(c: &mut Ctx) {
     log!("nn::diag::Abort: {} in {} ({}:{})", if c.x[0] != 0 { cs(c.x[0]) } else { String::new() }, if c.x[1] != 0 { cs(c.x[1]) } else { String::new() }, if c.x[2] != 0 { cs(c.x[2]) } else { String::new() }, c.x[3] as u32);
     if crate::kernel::mapped(c.x[4], 4) { let r = *(c.x[4] as *const u32); log!("  Result {:04}-{:04}", 2000 + (r & 0x1ff), r >> 9 & 0x1fff) }
-    crate::report(c, 0); crate::sys::quit(9)
+    crate::report(c, 0); std::process::exit(9)
 }
 
 const LANGS: [&str; 18] = ["ja", "en-US", "fr", "de", "it", "es", "zh-CN", "ko", "nl", "pt", "ru", "zh-TW", "en-GB", "fr-CA", "es-419", "zh-Hans", "zh-Hant", "pt-BR"];
@@ -171,8 +177,8 @@ pub fn find(n: &str) -> Option<Hle> { let _ = kernel::uptime; TABLE.iter().chain
 #[cfg(test)]
 mod tests {
     #[test] fn dates() {
-        let s = crate::sys::utc(1_775_257_415); assert_eq!(super::calendar(&s), [0xea, 7, 4, 3, 23, 3, 35, 0]); assert_eq!((s[2], crate::sys::unix(&s)), (5, 1_775_257_415)); // Friday, 2026-04-03 23:03:35 UTC
-        assert_eq!(crate::sys::unix(&crate::sys::utc(0)), 0);
+        let s = super::utc(1_775_257_415); assert_eq!(super::calendar(&s), [0xea, 7, 4, 3, 23, 3, 35, 0]); assert_eq!((s[2], super::unix(&s)), (5, 1_775_257_415)); // Friday, 2026-04-03 23:03:35 UTC
+        assert_eq!(super::unix(&super::utc(0)), 0);
     }
     #[test] fn names() { assert_eq!(super::fit("Player"), "Player"); assert_eq!(super::fit(&"é".repeat(20)).len(), 32); assert_eq!(super::fit(&format!("a{}", "é".repeat(20))).len(), 31) }
     #[test] fn dlc_folder_names() {
