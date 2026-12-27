@@ -1,17 +1,17 @@
-//! Horizon kernel calls on top of Win32/std. One lock guards all kernel objects.
-use crate::{call, log, new_ctx, place, report, win::*, world};
+//! Horizon kernel calls on top of `sys` and std. One lock guards all kernel objects.
+use crate::{call, log, new_ctx, place, report, sys::{self, commit, quit}, world};
 use a64::Ctx;
 use std::{cell::Cell, collections::{BTreeMap, HashMap}, sync::{atomic::{AtomicU32, Ordering::SeqCst}, Condvar, Mutex, MutexGuard, OnceLock}, time::{Duration, Instant}};
 
-/// Guest address-space layout, chosen once from whatever Windows has free.
+/// Guest address-space layout, chosen once from whatever the system has free.
 pub struct Layout { pub code: u64, pub alias: (u64, u64), pub heap: (u64, u64), pub stack: (u64, u64), pub tls: u64 }
 pub fn layout() -> &'static Layout { LAYOUT.get().unwrap() }
 static LAYOUT: OnceLock<Layout> = OnceLock::new();
 /// Reserve every region, sliding upwards in 4 GiB steps past occupied addresses. Must fit in 39 bits.
 pub fn reserve(code: u64) -> bool {
     let mut at = 0x10_0000_0000u64;
-    let mut take = |n: u64| -> Option<u64> { while at + n < 0x58_0000_0000 { let a = at; at += 0x1_0000_0000; if unsafe { VirtualAlloc(a, n as usize, RESERVE, RW) } == a { at = (a + n).next_multiple_of(0x1_0000_0000) + 0x1_0000_0000; return Some(a) } } None };
-    let mut go = || Some(Layout { code: take(code)?, alias: (take(0x4_0000_0000)?, 0x4_0000_0000), heap: (take(0x2_0000_0000)?, 0x2_0000_0000), stack: (take(0x1_0000_0000)?, 0x1_0000_0000), tls: take(0x10_0000)? });
+    let mut take = |n: u64, heap: bool| -> Option<u64> { while at + n < 0x58_0000_0000 { let a = at; at += 0x1_0000_0000; if if heap { sys::reserve_heap(a, n) == a } else { sys::reserve(a, n) } { at = (a + n).next_multiple_of(0x1_0000_0000) + 0x1_0000_0000; return Some(a) } } None };
+    let mut go = || Some(Layout { code: take(code, false)?, alias: (take(0x4_0000_0000, false)?, 0x4_0000_0000), heap: (take(0x2_0000_0000, true)?, 0x2_0000_0000), stack: (take(0x1_0000_0000, false)?, 0x1_0000_0000), tls: take(0x10_0000, false)? });
     go().is_some_and(|l| LAYOUT.set(l).is_ok())
 }
 const TOTAL_MEM: u64 = 0xCD50_0000;
@@ -40,7 +40,6 @@ pub fn mapped(a: u64, n: u64) -> bool {
     let w = world(); if a >= layout().code && a + n <= w.mods.last().unwrap().end { return true }
     k().regions.range(..=a).next_back().is_some_and(|(b, r)| a + n <= b + r.0)
 }
-fn commit(a: u64, n: u64) -> bool { n == 0 || unsafe { VirtualAlloc(a, n as usize, COMMIT, RW) != 0 } }
 impl Kernel {
     fn add(&mut self, o: Obj) -> u32 { self.next += 1; let h = 0x8000 + self.next; self.objs.insert(h, o); h }
     fn event(&mut self) -> (u32, usize) { self.events.push(false); let i = self.events.len() - 1; (self.add(Obj::Event(i)), i) }
@@ -87,15 +86,15 @@ fn new_thread(g: &mut Kernel, entry: u64, arg: u64, sp: u64, prio: i32, core: i3
     let h = g.add(Obj::Thread(t)); g.threads[t].handle = h; h
 }
 fn run_thread(t: usize, main: bool) {
-    crate::lazy::join();
-    let (mut c, entry) = { let mut g = k(); let th = &g.threads[t]; let (entry, arg, sp, h) = (th.entry, th.arg, th.sp, th.handle);
+    sys::join();
+    let (c, entry) = { let mut g = k(); let th = &g.threads[t]; let (entry, arg, sp, h) = (th.entry, th.arg, th.sp, th.handle);
         let mut c = new_ctx(sp, layout().tls + 0x200 * t as u64); c.thread = t;
         if main { c.x[1] = h as u64 } else { c.x[0] = arg }
         g.threads[t].ctx = &*c as *const Ctx as usize; (c, entry) };
     CUR.set((t, &*c as *const Ctx as usize)); if t == crate::prof::thread() { CTX0.store(&*c as *const Ctx as usize, SeqCst); crate::prof::start() }
-    call(&mut c, entry); exit_thread(t)
+    let mut c = std::mem::ManuallyDrop::new(c); sys::guest_thread(|| { call(&mut c, entry); exit_thread(t) })
 }
-fn exit_thread(t: usize) -> ! { k().threads[t].done = true; CV.notify_all(); if t == 0 { log!("thread principal terminou"); std::process::exit(0) } unsafe { ExitThread(0) } }
+fn exit_thread(t: usize) -> ! { k().threads[t].done = true; CV.notify_all(); if t == 0 { log!("the main thread ended"); quit(0) } sys::exit_thread() }
 pub fn boot() {
     let sp = layout().stack.0 + 0x1000_0000; commit(layout().tls, 0x10_0000); commit(sp - MAIN_STACK, MAIN_STACK);
     { let mut g = k(); g.regions.insert(layout().tls, (0x10_0000, 0xC, 3)); g.regions.insert(sp - MAIN_STACK, (MAIN_STACK, 0xB, 3)); new_thread(&mut g, layout().code, 0, sp, 44, 0); g.threads[0].name = "main".into(); }
@@ -112,9 +111,9 @@ pub unsafe extern "win64" fn svc(c: *mut Ctx, n: u32) {
         0x01 => { let mut g = k(); if x[1] > layout().heap.1 || !commit(layout().heap.0, x[1]) { res = 0xD001 } else { if x[1] > 0 { g.regions.insert(layout().heap.0, (x[1], 5, 3)); } g.heap = x[1]; c.x[1] = layout().heap.0; drop(g); crate::lazy::start(layout().heap.0, x[1]) } }
         0x02 | 0x03 => {}
         0x04 => { let mut g = k(); if !commit(x[0], x[2]) { res = 0xD401 } else { std::ptr::copy_nonoverlapping(x[1] as *const u8, x[0] as *mut u8, x[2] as usize); g.regions.insert(x[0], (x[2], 0xB, 3)); } }
-        0x05 => { let mut g = k(); std::ptr::copy_nonoverlapping(x[0] as *const u8, x[1] as *mut u8, x[2] as usize); g.regions.remove(&x[0]); VirtualFree(x[0], x[2] as usize, 0x4000); }
+        0x05 => { let mut g = k(); std::ptr::copy_nonoverlapping(x[0] as *const u8, x[1] as *mut u8, x[2] as usize); g.regions.remove(&x[0]); sys::decommit(x[0], x[2]); }
         0x06 => { let (b, s, ty, p) = query(&k(), x[2]); let o = x[0] as *mut u64; *o = b; *o.add(1) = s; *(o.add(2) as *mut [u32; 6]) = [ty, 0, p, 0, 0, 0]; c.x[1] = 0 }
-        0x07 => { log!("the game called ExitProcess"); report(c, 0); std::process::exit(0) }
+        0x07 => { log!("the game called ExitProcess"); report(c, 0); quit(0) }
         0x08 => { let h = new_thread(&mut k(), x[1], x[2], x[3], x[4] as i32, x[5] as i32); c.x[1] = h as u64 }
         0x09 => { let mut g = k(); if let Some(&Obj::Thread(t)) = g.objs.get(&(x[0] as u32)) { g.threads[t].started = true; drop(g);
             std::thread::Builder::new().stack_size(2 << 20).spawn(move || run_thread(t, false)).unwrap(); } else { res = BAD_HANDLE } }
@@ -150,10 +149,10 @@ pub unsafe extern "win64" fn svc(c: *mut Ctx, n: u32) {
             } } }
             if !g.queue.iter().any(|&t| matches!(g.threads[t].wait, Wait::Cond { cv, .. } if cv == x[0])) { word(x[0]).store(0, SeqCst) }
             CV.notify_all(); return }
-        0x1f => { let s = std::ffi::CStr::from_ptr(x[1] as *const i8).to_string_lossy(); log!("ConnectToNamedPort({s}) refused: service without a replacement"); for a in crate::trace(c, 8) { eprintln!("      {}", place(a)) } if std::env::var_os("GC_CONTINUE").is_none() { std::process::exit(8) } res = NOT_FOUND }
+        0x1f => { let s = std::ffi::CStr::from_ptr(x[1] as *const i8).to_string_lossy(); log!("ConnectToNamedPort({s}) refused: service without a replacement"); for a in crate::trace(c, 8) { eprintln!("      {}", place(a)) } if std::env::var_os("GC_CONTINUE").is_none() { quit(8) } res = NOT_FOUND }
         0x21 | 0x22 => { log!("SendSyncRequest without a service"); res = BAD_HANDLE }
         0x24 => c.x[1] = 0x51, 0x25 => { let g = k(); c.x[1] = if x[1] as u32 == 0xFFFF8000 { me as u64 + 1 } else if let Some(Obj::Thread(t)) = g.objs.get(&(x[1] as u32)) { *t as u64 + 1 } else { res = BAD_HANDLE; 0 } }
-        0x26 => { log!("svcBreak reason={:#x} info={:#x} size={:#x}", x[0], x[1], x[2]); report(c, 0); std::process::exit(6) }
+        0x26 => { log!("svcBreak reason={:#x} info={:#x} size={:#x}", x[0], x[1], x[2]); report(c, 0); quit(6) }
         0x27 => { let s = std::slice::from_raw_parts(x[0] as *const u8, x[1] as usize); log!("debug: {}", String::from_utf8_lossy(s).trim_end()) }
         0x29 => { let w = world(); c.x[1] = match (x[1], x[3]) { (0, _) => 7, (1, _) => 0xffff_ffff_f000_0000, (2, _) => layout().alias.0, (3, _) => layout().alias.1, (4, _) => layout().heap.0, (5, _) => layout().heap.1, (6, _) => TOTAL_MEM, (7, _) => w.mods[3].end - layout().code + MAIN_STACK + k().heap,
             (8, _) => 0, (9, _) => 0, (10, _) => 0, (11, i) => 0x9E37_79B9_7F4A_7C15u64.wrapping_mul(i + 1), (12, _) => 0x800_0000, (13, _) => (1 << 39) - 0x800_0000, (14, _) => layout().stack.0, (15, _) => layout().stack.1, (16 | 17, _) => 0, (18, _) => 0x0100EB500D92E000, (20, _) => 0, (21, _) => TOTAL_MEM, (22, _) => 0x1000_0000,
@@ -168,7 +167,7 @@ pub unsafe extern "win64" fn svc(c: *mut Ctx, n: u32) {
             if new.is_some_and(|v| a.compare_exchange(x[2] as u32, v, SeqCst, SeqCst).is_err()) { res = 0xFA01 } else { for t in &ws[..take] { g.wake(*t) } CV.notify_all(); } }
         0x45 => { let mut g = k(); let (h, e) = g.event(); let r = g.add(Obj::Event(e)); c.x[1] = h as u64; c.x[2] = r as u64 }
         0x28 | 0x2a | 0x2b | 0x36 | 0x32 => {}
-        _ => { log!("svc {n:#x} not implemented"); report(c, 0); std::process::exit(7) }
+        _ => { log!("svc {n:#x} not implemented"); report(c, 0); quit(7) }
     }
     c.x[0] = res;
 }

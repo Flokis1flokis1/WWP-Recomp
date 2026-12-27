@@ -1,7 +1,8 @@
 //! WWP Recomp: translates the user's own copy of the game (`setup`), then is its launcher (`launcher`) and runs it.
 //! Nothing of the game is in this program: the translated code is read from `gen/`, the data from the dump.
 #![windows_subsystem = "windows"]
-mod audio; mod config; mod gl; mod hle; mod input; mod joycon; mod kernel; mod launcher; mod lazy; mod nvn; mod pcm; mod perf; mod prof; mod render; mod savegame; mod setup; mod sound; mod ui; mod win;
+mod audio; mod config; mod gl; mod hle; mod input; #[cfg(windows)] mod joycon; #[cfg(not(windows))] mod x11; mod kernel; mod launcher; mod lazy; mod nvn; mod pcm; mod perf; mod prof; mod render; mod savegame; mod setup; mod sound; mod ui;
+#[cfg_attr(windows, path = "sys_win.rs")] #[cfg_attr(not(windows), path = "sys_linux.rs")] mod sys;
 use a64::{interp, nso::Nso, Ctx};
 use std::{path::{Path, PathBuf}, sync::OnceLock};
 
@@ -11,7 +12,7 @@ static GEN: OnceLock<Gen> = OnceLock::new();
 fn gen() -> &'static Gen { GEN.get().unwrap() }
 fn open_gen(d: &Path) -> Result<Gen, String> {
     if !setup::ready(d) { return Err("the game was not recompiled by this version yet: open WWP Recomp".into()) }
-    let e = |e: std::io::Error| e.to_string(); let (code, len) = win::map_code(&d.join("code.bin")).ok_or("could not open code.bin")?;
+    let e = |e: std::io::Error| e.to_string(); let (code, len) = sys::map_code(&d.join("code.bin")).ok_or("could not open code.bin")?;
     Ok(Gen { code, len, map: std::fs::read(d.join("map.bin")).map_err(e)?, hooks: std::fs::read_to_string(d.join("hooks.txt")).map_err(e)? })
 }
 
@@ -23,7 +24,7 @@ pub fn world() -> &'static World { WORLD.get().unwrap() }
 #[macro_export]
 macro_rules! log { ($($a:tt)*) => {{ use std::io::Write; let s = format!("[{:8.3}] {}\n", $crate::kernel::uptime(), format_args!($($a)*)); let _ = std::io::stderr().lock().write_all(s.as_bytes()); }} }
 
-fn die(m: &str) -> ! { eprintln!("error: {m}"); std::process::exit(1) }
+fn die(m: &str) -> ! { eprintln!("error: {m}"); sys::quit(1) }
 fn r32(o: usize) -> u32 { a64::nso::r32(&gen().map, o) as u32 }
 
 fn load(game: PathBuf, save: PathBuf) -> World { unsafe {
@@ -32,8 +33,8 @@ fn load(game: PathBuf, save: PathBuf) -> World { unsafe {
     let span: usize = nsos.iter().map(Nso::span).sum();
     if !kernel::reserve(span as u64) { die("no free address space") }
     let base = kernel::layout().code;
-    if win::VirtualAlloc(base, span, win::COMMIT, win::RW) != base { die("out of memory") }
-    let table = win::VirtualAlloc(0, span, win::RESERVE | win::COMMIT, win::RW);
+    if !sys::commit(base, span as u64) { die("out of memory") }
+    let table = sys::alloc(span as u64); if table == 0 { die("out of memory") }
     let (mut at, mut p, mut mods) = (0usize, 0usize, vec![]);
     for (n, name) in nsos.iter().zip(names) {
         let words = r32(p + 4) as usize;
@@ -66,7 +67,7 @@ pub fn call(c: &mut Ctx, pc: u64) {
 unsafe extern "win64" fn on_ext(c: *mut Ctx, to: u64) -> u64 {
     if to == EXIT { return 0 }
     if nvn::dispatch(&mut *c, to) { return (*c).x[30] }
-    log!("jump to an invalid address {to:#x}"); report(&*c, 0); std::process::exit(3)
+    log!("jump to an invalid address {to:#x}"); report(&*c, 0); sys::quit(3)
 }
 static TRACE: std::sync::LazyLock<Option<String>> = std::sync::LazyLock::new(|| std::env::var("GC_TRACE").ok());
 static COUNTS: std::sync::Mutex<std::collections::BTreeMap<&'static str, u32>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
@@ -83,7 +84,7 @@ unsafe extern "win64" fn on_hle(c: *mut Ctx, id: u32) {
 unsafe extern "win64" fn on_interp(c: *mut Ctx, w: u32, pc: u32) {
     let c = &mut *c;
     if interp::exec(c, w) || special(c, w) { return }
-    log!("unknown instruction {w:08x}"); report(c, kernel::layout().code + pc as u64); std::process::exit(4)
+    log!("unknown instruction {w:08x}"); report(c, kernel::layout().code + pc as u64); sys::quit(4)
 }
 unsafe fn special(c: &mut Ctx, w: u32) -> bool {
     use std::arch::x86_64::cmpxchg16b; use std::sync::atomic::Ordering::SeqCst;
@@ -145,25 +146,21 @@ pub fn guest_pc(host: u64) -> u64 { {
         if l > 0 { best = b + 4 * (l as u32 - 1) } if l < n { break } p += 4 * n }
     kernel::layout().code + best as u64
 } }
-unsafe extern "system" fn on_fault(e: *mut win::ExcPtrs) -> i32 {
-    let r = &*(*e).rec; let (lo, hi) = GEN.get().map_or((0, 0), |g| (g.code, g.code + g.len));
-    if r.code != 0xC0000005 && r.code != 0xC000001D && r.code != 0xC0000094 { return 0 }
-    if r.code == 0xC0000005 && r.info[0] < 2 && lazy::fault(r.info[1], r.info[0] == 1) { return -1 }
-    let reg = |o: usize| *((*e).ctx.add(o) as *const u64);
-    if r.code == 0xC0000005 { eprintln!("memory fault: {} {:#x} (host {:#x})", ["read", "write"].get(r.info[0] as usize).unwrap_or(&"execute"), r.info[1], r.addr) } else { eprintln!("exception {:#x} at {:#x}", r.code, r.addr) }
-    if (lo..hi).contains(&r.addr) {
-        report(&*((reg(0x90) - 128) as *const Ctx), guest_pc(r.addr)); // rbx
-    } else if let Some(c) = kernel::current() { eprintln!("inside the runtime"); report(&*c, 0) }
-    std::process::exit(5)
+fn on_fault(f: &sys::Fault) -> bool {
+    use sys::Kind::*; let (lo, hi) = GEN.get().map_or((0, 0), |g| (g.code, g.code + g.len)); let a = f.kind;
+    if match a { Read(a) => unsafe { lazy::fault(a, false) }, Write(a) => unsafe { lazy::fault(a, true) }, _ => false } { return true }
+    match a { Read(x) | Write(x) | Execute(x) => eprintln!("memory fault: {} {x:#x} (host {:#x})", match a { Read(_) => "read", Write(_) => "write", _ => "execute" }, f.pc), Other(c) => eprintln!("exception {c:#x} at {:#x}", f.pc) }
+    if (lo..hi).contains(&f.pc) { report(unsafe { &*((f.rbx - 128) as *const Ctx) }, guest_pc(f.pc)) } else if let Some(c) = kernel::current() { eprintln!("inside the runtime"); report(unsafe { &*c }, 0) }
+    sys::quit(5)
 }
 /// Where `gen`, `save`, `cache` and the settings are: beside the program, or the project folder while it runs from `target/`.
 pub fn home() -> PathBuf { std::env::current_exe().ok().and_then(|e| e.ancestors().find(|d| d.ends_with("target")).filter(|t| t.with_file_name("hooks.txt").is_file()).or(Some(&e)).and_then(Path::parent).map(PathBuf::from)).unwrap_or_else(|| PathBuf::from(".")) }
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
     let Some(first) = a.first() else { return launcher::run() };
-    if first == "--controllers" { win::console(); return input::monitor() }
+    if first == "--controllers" { sys::console(); return input::monitor() }
     if first == "--recompile" { // without the window: WWP Recomp --recompile <dump>
-        win::console(); let d = a.get(1).map(PathBuf::from).unwrap_or_else(|| config::Config::load().game());
+        sys::console(); let d = a.get(1).map(PathBuf::from).unwrap_or_else(|| config::Config::load().game());
         match setup::recompile(&d, &home().join("gen"), &mut |p, s| println!("{:3}% {s}", (p * 100.0) as u32)) { Ok(()) => return, Err(e) => die(&e) }
     }
     if first == "--play" { let c = config::Config::load(); for (k, v) in c.env() { std::env::set_var(k, v) } return play(c.game(), None) }
@@ -172,15 +169,15 @@ fn main() {
 }
 /// Runs the game in `root`, for `limit` seconds at most.
 fn play(root: PathBuf, limit: Option<u64>) {
-    // The project folder is looked up from the .exe, so it can be moved. GC_SAVE points tests at another save folder.
+    // The project folder is looked up from the program, so it can be moved. GC_SAVE points tests at another save folder.
     let home = home();
     let save = std::env::var_os("GC_SAVE").map(PathBuf::from).unwrap_or_else(|| home.join("save"));
     kernel::uptime(); if GEN.set(open_gen(&home.join("gen")).unwrap_or_else(|e| die(&e))).is_err() { unreachable!() }
     if WORLD.set(load(root, save)).is_err() { unreachable!() }
-    unsafe { win::AddVectoredExceptionHandler(1, on_fault); }
+    sys::on_fault(on_fault); sys::mark_game();
     let n = world().hooks.iter().filter(|h| h.1.is_some()).count();
     log!("modules loaded; {n} of {} intercepted functions implemented", world().hooks.len());
     for m in &world().mods { log!("  {:8} {:#x}..{:#x}", m.name, m.base, m.end) }
-    if let Some(s) = limit { std::thread::spawn(move || { std::thread::sleep(std::time::Duration::from_secs(s.saturating_sub(5))); COUNTS.lock().unwrap().clear(); std::thread::sleep(std::time::Duration::from_secs(s.min(5))); counts(); log!("{s}s limit reached"); nvn::summary(); lazy::summary(); kernel::dump(); std::process::exit(0) }); }
+    if let Some(s) = limit { std::thread::spawn(move || { std::thread::sleep(std::time::Duration::from_secs(s.saturating_sub(5))); COUNTS.lock().unwrap().clear(); std::thread::sleep(std::time::Duration::from_secs(s.min(5))); counts(); log!("{s}s limit reached"); nvn::summary(); lazy::summary(); kernel::dump(); sys::quit(0) }); }
     render::start(); input::start(); kernel::boot();
 }

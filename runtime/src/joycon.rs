@@ -61,10 +61,10 @@ pub fn state() -> Pad { let h = HALF.lock().unwrap(); merge(h[0], h[1]) }
 unsafe fn follow(path: &[u16], right: bool) -> Result<(), u32> {
     let Some(mut d) = Dev::open(path) else { return Err(GetLastError()) }; let name = if right { "Joy-Con (R)" } else { "Joy-Con (L)" };
     let c = calibration(&mut d, right)?; d.ask(0x40, &[0])?; d.ask(0x30, &[1])?; d.ask(3, &[0x30])?; // no motion data, player 1 light, full reports
-    log!("controle: {name} conectado"); let (mut b, mut good, mut asked) = ([0; 362], Instant::now(), Instant::now());
+    log!("input: {name} connected"); let (mut b, mut good, mut asked) = ([0; 362], Instant::now(), Instant::now());
     loop { let r = d.read(&mut b, 200);
         match r { Ok(n) if n >= 12 && matches!(b[0], 0x21 | 0x30) => { good = Instant::now(); HALF.lock().unwrap()[right as usize] = parse(&b, right, &c) }
-            Err(e) => { log!("controle: {name} desconectado"); return Err(e) }
+            Err(e) => { log!("input: {name} disconnected"); return Err(e) }
             _ if good.elapsed() > Duration::from_millis(500) => { HALF.lock().unwrap()[right as usize] = Pad::default(); if asked.elapsed() > Duration::from_secs(2) { asked = Instant::now(); d.ask(3, &[0x30])?; } } // silent or back in the simple mode
             _ => {} } }
 }

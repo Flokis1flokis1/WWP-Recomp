@@ -380,7 +380,7 @@ pub fn start() {
     let (tx, rx) = mpsc::channel(); let (atx, arx) = mpsc::channel(); let _ = JOBS.set(Mutex::new((tx, arx)));
     let list = |n: &str| -> Vec<u64> { std::env::var(n).unwrap_or_default().split(',').filter_map(|x| x.parse().ok()).collect() }; let (shots, caps) = (list("GC_SHOT"), list("GC_CAP")); let copies = std::env::var("GC_CAP").is_ok_and(|v| v == "copy"); // frames that copy textures
     std::thread::Builder::new().stack_size(16 << 20).spawn(move || unsafe {
-        crate::lazy::join();
+        crate::sys::join();
         let mut r = match Renderer::new(Mem::Live { rec: None }) { Ok(r) => r, Err(e) => { log!("video unavailable: {e}"); return } };
         let (mut n, mut ms) = (0, 0.0);
         let mut todo: VecDeque<Todo> = VecDeque::new();

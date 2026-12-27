@@ -4,7 +4,8 @@ fn main() {
     let root = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap()).join(".."); let mut h = 0xcbf29ce484222325u64;
     for f in ["translator/src/lib.rs", "a64/src/lib.rs", "a64/src/nso.rs", "a64/src/interp.rs", "hooks.txt"] { let p = root.join(f); println!("cargo:rerun-if-changed={}", p.display()); for b in fs::read(&p).unwrap() { if b != b'\r' { h = (h ^ b as u64).wrapping_mul(0x100000001b3) } } }
     println!("cargo:rustc-env=GC_STAMP={h:016x}"); println!("cargo:rerun-if-changed=build.rs");
-    let o = PathBuf::from(env::var("OUT_DIR").unwrap()).join("resources.o"); fs::write(&o, object()).unwrap(); println!("cargo:rustc-link-arg-bins={}", o.display());
+    let out = PathBuf::from(env::var("OUT_DIR").unwrap()); fs::write(out.join("icon.bin"), icon(64)).unwrap(); // for the windows on Linux
+    if env::var_os("CARGO_CFG_WINDOWS").is_some() { let o = out.join("resources.o"); fs::write(&o, object()).unwrap(); println!("cargo:rustc-link-arg-bins={}", o.display()) }
 }
 /// The icon: a track with its target, on a blue to pink square. BGRA, bottom-up.
 fn icon(n: usize) -> Vec<u8> {

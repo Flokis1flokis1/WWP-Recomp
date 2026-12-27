@@ -1,37 +1,30 @@
 //! The window of WWP Recomp: recompiles the first time, then holds the settings, edits the save and starts the game.
-#![allow(non_snake_case)]
-use crate::{config::Config, home, savegame::{self, Kind, Save}, setup, ui::{self, wide, Align::*, Style, Ui, R}};
-use std::{os::windows::process::CommandExt, path::{Path, PathBuf}, process::{Command, Stdio}, sync::{Arc, Mutex}};
-type W = usize;
-#[repr(C)] struct WndClass { style: u32, proc_: unsafe extern "system" fn(W, u32, usize, isize) -> isize, a: i32, b: i32, inst: W, icon: W, cursor: W, brush: W, menu: *const u16, name: *const u16 }
-#[link(name = "user32")] extern "system" { fn RegisterClassW(c: *const WndClass) -> u16; fn CreateWindowExW(e: u32, c: *const u16, t: *const u16, s: u32, x: i32, y: i32, w: i32, h: i32, p: W, m: W, i: W, l: W) -> W; fn DefWindowProcW(h: W, m: u32, w: usize, l: isize) -> isize; fn GetMessageW(m: *mut [u64; 6], h: W, a: u32, b: u32) -> i32; fn TranslateMessage(m: *const [u64; 6]) -> i32; fn DispatchMessageW(m: *const [u64; 6]) -> isize; fn PostQuitMessage(c: i32); fn AdjustWindowRect(r: *mut [i32; 4], s: u32, m: i32) -> i32; fn LoadCursorW(i: W, n: usize) -> W; fn LoadIconW(i: W, n: usize) -> W;
-    fn GetDC(h: W) -> W; fn ReleaseDC(h: W, d: W) -> i32; fn ValidateRect(h: W, r: usize) -> i32; fn ShowWindow(h: W, c: i32) -> i32; fn SetForegroundWindow(h: W) -> i32; fn PostMessageW(h: W, m: u32, w: usize, l: isize) -> i32; fn SetTimer(h: W, i: usize, ms: u32, f: usize) -> usize; fn SetCapture(h: W) -> W; fn ReleaseCapture() -> i32; fn FindWindowW(c: *const u16, t: *const u16) -> W; fn MapVirtualKeyW(k: u32, t: u32) -> u32; fn GetKeyNameTextW(l: i32, s: *mut u16, n: i32) -> i32; fn GetSystemMetrics(i: i32) -> i32; }
-#[link(name = "kernel32")] extern "system" { fn GetModuleHandleW(n: *const u16) -> W; fn GetLocalTime(t: *mut [u16; 8]); }
-#[link(name = "gdi32")] extern "system" { fn GetDeviceCaps(d: W, i: i32) -> i32; }
+use crate::{config::Config, home, savegame::{self, Kind, Save}, setup, sys, ui::{self, Align::*, Style, Ui, R}};
+use std::{path::{Path, PathBuf}, process::{Command, Stdio}, sync::{Arc, Mutex}};
+#[cfg_attr(windows, path = "launcher_win.rs")] #[cfg_attr(not(windows), path = "launcher_linux.rs")] mod shell;
+use shell::{game_open, key_name, post};
 
-const SIZE: (f32, f32) = (1040.0, 680.0); const CLASS: &str = "wwprecomp";
+const SIZE: (f32, f32) = (1040.0, 680.0);
 const PAGES: [&str; 6] = ["Play", "Video", "Sound & game", "Controls", "Save", "System"];
 /// Our messages: something changed in the background; do `App::todo`; the game ended with code `w`.
 const REFRESH: u32 = 0x8000; const DO: u32 = 0x8001; const ENDED: u32 = 0x8002;
 #[derive(Clone, PartialEq)] enum Act { Play, PickGame, Recompile, Coins(u32), Unlock(Vec<Kind>), Restore(String), Open(PathBuf), TestPad, DropCache }
-enum Modal { None, Say(String, String), Ask(String, String, &'static str, Act), Key(u32) }
+enum Modal { None, Say(String, String), Ask(String, String, &'static str, Act), Key(u32), /** What the gamepads send, live. */ #[cfg(not(windows))] Pads }
 #[derive(Default)] struct Work { busy: bool, at: f32, what: String, end: Option<Result<(), String>> }
-struct App { ui: Ui, hwnd: W, page: usize, cfg: Config, check: setup::Check, ready: bool, art: Option<Vec<u32>>, save: Result<Save, String>, coins: String, backups: Vec<String>, pick: usize, modal: Modal, work: Arc<Mutex<Work>>, todo: Option<Act>, /** Recompiling by itself, after an update: no message at the end. */ quiet: bool, /** Where the first row of the page starts. */ top: f32 }
+struct App { ui: Ui, window: usize, page: usize, cfg: Config, check: setup::Check, ready: bool, art: Option<Vec<u32>>, save: Result<Save, String>, coins: String, backups: Vec<String>, pick: usize, modal: Modal, work: Arc<Mutex<Work>>, todo: Option<Act>, /** Recompiling by itself, after an update: no message at the end. */ quiet: bool, /** Where the first row of the page starts. */ top: f32 }
 
 fn save_dir() -> PathBuf { std::env::var_os("GC_SAVE").map(PathBuf::from).unwrap_or_else(|| home().join("save")) }
 fn backup_dir() -> PathBuf { std::env::var_os("GC_SAVE").map(|s| PathBuf::from(s).with_extension("backups")).unwrap_or_else(|| home().join("save-backups")) }
 fn log_file() -> PathBuf { home().join("game.log") }
-fn game_open() -> bool { unsafe { FindWindowW(wide("gcrecomp").as_ptr(), std::ptr::null()) != 0 } }
-fn stamp() -> String { let mut t = [0; 8]; unsafe { GetLocalTime(&mut t) }; format!("{:04}-{:02}-{:02} {:02}.{:02}.{:02}", t[0], t[1], t[3], t[4], t[5], t[6]) }
+fn stamp() -> String { let t = sys::local(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)); format!("{:04}-{:02}-{:02} {:02}.{:02}.{:02}", t[0], t[1], t[3], t[4], t[5], t[6]) }
 fn dots(n: u32) -> String { let s = n.to_string(); s.char_indices().map(|(i, c)| if i > 0 && (s.len() - i) % 3 == 0 { format!(",{c}") } else { c.to_string() }).collect() }
 fn plural(n: usize, one: &str, many: &str) -> String { format!("{n} {}", if n == 1 { one } else { many }) }
-fn key_name(k: i32) -> String { unsafe { let s = MapVirtualKeyW(k as u32, 0); let ext = matches!(k, 0x21..=0x28 | 0x2D | 0x2E | 0x6F) as u32; let mut b = [0u16; 40]; let n = GetKeyNameTextW((s << 16 | ext << 24) as i32, b.as_mut_ptr(), 40); if n > 0 { String::from_utf16_lossy(&b[..n as usize]) } else { format!("Key {k:02X}") } } }
 /// Cache made by the runtime (decoded sounds and ready shaders), in MB.
 fn cache_mb() -> u64 { std::fs::read_dir(home().join("cache")).map_or(0, |r| r.flatten().filter_map(|e| e.metadata().ok()).map(|m| m.len()).sum::<u64>() >> 20) }
 
 impl App {
     unsafe fn new(k: f32) -> App {
-        let cfg = Config::load(); let mut a = App { ui: Ui::new(SIZE.0, SIZE.1, k), hwnd: 0, page: 0, check: setup::check(&cfg.game()), ready: setup::ready(&home().join("gen")), cfg, art: None, save: Err(String::new()), coins: String::new(), backups: vec![], pick: 0, modal: Modal::None, work: Arc::default(), todo: None, quiet: false, top: 88.0 }; a.load_art(); a.load_save(); a
+        let cfg = Config::load(); let mut a = App { ui: Ui::new(SIZE.0, SIZE.1, k), window: 0, page: 0, check: setup::check(&cfg.game()), ready: setup::ready(&home().join("gen")), cfg, art: None, save: Err(String::new()), coins: String::new(), backups: vec![], pick: 0, modal: Modal::None, work: Arc::default(), todo: None, quiet: false, top: 88.0 }; a.load_art(); a.load_save(); a
     }
     /// The cover comes from the user's dump.
     unsafe fn load_art(&mut self) { let r = R(276.0, 132.0, 256.0, 256.0); self.ui.rect(r, 0.0, ui::CARD); let d = self.cfg.game().join("control"); let p = ["icon_AmericanEnglish.dat", "icon_Japanese.dat"].map(|n| d.join(n)).into_iter().find(|p| p.is_file()); self.art = p.and_then(|p| self.ui.picture(r, &p)).map(|_| self.ui.grab(r)) }
@@ -70,7 +63,7 @@ impl App {
         self.ui.text(R(256.0, 640.0, 756.0, 20.0), "For personal use with your own copy of the game. Do not share the gen and cache folders.", 12.0, false, ui::DIM, Left);
     }
     fn install(&mut self) {
-        self.ui.text(R(256.0, 40.0, 700.0, 44.0), "Recompile the game", 30.0, true, ui::TEXT, Left); self.ui.para(R(256.0, 88.0, 740.0, 60.0), "The first time, WWP Recomp translates the code of your own Switch copy to Windows. It takes a few seconds and nothing leaves your computer.", 14.5, ui::DIM);
+        self.ui.text(R(256.0, 40.0, 700.0, 44.0), "Recompile the game", 30.0, true, ui::TEXT, Left); self.ui.para(R(256.0, 88.0, 740.0, 60.0), &format!("The first time, WWP Recomp translates the code of your own Switch copy to {}. It takes a few seconds and nothing leaves your computer.", sys::NAME), 14.5, ui::DIM);
         self.ui.frame(R(256.0, 152.0, 756.0, 230.0), 14.0, ui::CARD, ui::EDGE); self.ui.text(R(280.0, 168.0, 400.0, 26.0), "Game folder", 16.0, true, ui::TEXT, Left); let p = self.cfg.game(); let p = p.canonicalize().map(|c| c.to_string_lossy().trim_start_matches(r"\\?\").to_string()).unwrap_or_else(|_| p.display().to_string());
         self.ui.text(R(280.0, 196.0, 540.0, 24.0), &p, 13.5, false, ui::DIM, Left); let busy = self.work.lock().unwrap().busy; if self.ui.button(R(840.0, 174.0, 148.0, 40.0), "Choose...", Style::Plain) && !busy { self.todo = Some(Act::PickGame) }
         let mut v: Vec<(String, bool)> = self.check.items.iter().map(|i| (i.0.to_string(), i.1)).collect(); v.push((if self.check.dlc > 0 { plural(self.check.dlc, "DLC found", "DLCs found") } else { "No DLCs (optional)".into() }, true));
@@ -136,12 +129,13 @@ impl App {
         if matches!(self.modal, Modal::None) { return } if !self.ui.off { self.ui.io.click = false; self.ui.io.text.clear() } self.ui.off = false;
         self.ui.rect(R(0.0, 0.0, SIZE.0, SIZE.1), 0.0, 0xb0060812); let b = R(290.0, 210.0, 460.0, 260.0); self.ui.frame(b, 14.0, 0xff1c2240, 0xff3a4370); let (ok, no) = (R(b.0 + b.2 - 194.0, b.1 + b.3 - 66.0, 170.0, 44.0), R(b.0 + b.2 - 330.0, b.1 + b.3 - 66.0, 124.0, 44.0));
         let keys = std::mem::take(&mut self.ui.io.text); let (enter, esc) = (keys.contains('\r'), keys.contains('\u{1b}'));
-        let (t, s) = match &self.modal { Modal::Say(t, s) | Modal::Ask(t, s, ..) => (t.clone(), s.clone()), _ => ("Press a key".into(), "The next key you press will be used for this button. Click Cancel to give up.".into()) };
+        let (t, s) = match &self.modal { Modal::Say(t, s) | Modal::Ask(t, s, ..) => (t.clone(), s.clone()), #[cfg(not(windows))] Modal::Pads => ("Controllers".into(), crate::input::describe(&crate::input::pads()).replace(" left:", "\nleft:").replace("   right:", "\nright:")), _ => ("Press a key".into(), "The next key you press will be used for this button. Click Cancel to give up.".into()) };
         self.ui.text(R(b.0 + 24.0, b.1 + 18.0, 412.0, 32.0), &t, 19.0, true, ui::TEXT, Left); self.ui.para(R(b.0 + 24.0, b.1 + 60.0, 412.0, 130.0), &s, 14.5, ui::DIM);
         match std::mem::replace(&mut self.modal, Modal::None) {
             Modal::Say(t, s) => if !(self.ui.button(ok, "OK", Style::Main) || enter || esc) { self.modal = Modal::Say(t, s) },
             Modal::Ask(t, s, yes, a) => { let y = self.ui.button(ok, yes, Style::Main) || enter; let n = self.ui.button(no, "Cancel", Style::Plain) || esc; if y { self.todo = Some(a) } else if !n { self.modal = Modal::Ask(t, s, yes, a) } }
             Modal::Key(k) => if let Some(v) = self.ui.io.key.take() { if v == 0x7A { self.say("Reserved key", "F11 toggles full screen. Choose another key.") } else { self.cfg.bind(v, k); if let Err(e) = self.cfg.save() { self.say("Controls", e) } } } else if !self.ui.button(ok, "Cancel", Style::Plain) { self.modal = Modal::Key(k) },
+            #[cfg(not(windows))] Modal::Pads => if !(self.ui.button(ok, "Close", Style::Main) || esc) { self.modal = Modal::Pads },
             Modal::None => {} }
     }
 
@@ -150,12 +144,12 @@ impl App {
         if game_open() { return self.say("Play", "The game is already open.") } self.check = setup::check(&self.cfg.game()); if !self.check.ok { return self.say("Play", "The game folder was not found. Choose it in System, Game folder.") }
         if self.work.lock().unwrap().busy { return self.say("Play", "Wait for the recompilation to finish.") } if !setup::ready(&home().join("gen")) { self.ready = false; self.page = 0; return }
         let run = || -> std::io::Result<std::process::Child> { let log = std::fs::File::create(log_file())?; Command::new(std::env::current_exe()?).arg(self.cfg.game()).envs(self.cfg.env()).stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log).spawn() };
-        match run() { Err(e) => self.say("Play", format!("The game did not open: {e}")), Ok(mut c) => { let h = self.hwnd; unsafe { ShowWindow(h, 0) }; std::thread::spawn(move || { let code = c.wait().ok().and_then(|s| s.code()).unwrap_or(-1); unsafe { PostMessageW(h, ENDED, code as u32 as usize, 0) } }); } }
+        match run() { Err(e) => self.say("Play", format!("The game did not open: {e}")), Ok(mut c) => { let h = self.window; shell::hide(h); std::thread::spawn(move || { let code = c.wait().ok().and_then(|s| s.code()).unwrap_or(-1); post(h, ENDED, code as u32 as usize) }); } }
     }
     fn recompile(&mut self) {
         { let mut w = self.work.lock().unwrap(); if w.busy { return } *w = Work { busy: true, ..Default::default() } } if game_open() { self.work.lock().unwrap().busy = false; return self.say("Recompile", "Close the game first.") }
-        let (w, d, h) = (self.work.clone(), self.cfg.game(), self.hwnd);
-        std::thread::spawn(move || { let r = setup::recompile(&d, &home().join("gen"), &mut |p, s| { let mut w = w.lock().unwrap(); w.at = p; w.what = s.into(); drop(w); unsafe { PostMessageW(h, REFRESH, 0, 0) }; }); let mut g = w.lock().unwrap(); g.busy = false; g.end = Some(r); drop(g); unsafe { PostMessageW(h, REFRESH, 0, 0) }; });
+        let (w, d, h) = (self.work.clone(), self.cfg.game(), self.window);
+        std::thread::spawn(move || { let r = setup::recompile(&d, &home().join("gen"), &mut |p, s| { let mut w = w.lock().unwrap(); w.at = p; w.what = s.into(); drop(w); post(h, REFRESH, 0); }); let mut g = w.lock().unwrap(); g.busy = false; g.end = Some(r); drop(g); post(h, REFRESH, 0); });
     }
     /// Backup, change, write. The files are read again first: the game may have written them since.
     fn edit(&mut self, f: impl FnOnce(&mut Save) -> String) {
@@ -168,8 +162,8 @@ impl App {
         Act::Coins(n) => self.edit(|s| { s.set_coins(n); format!("You now have {} G Coins.", dots(s.coins())) }),
         Act::Unlock(v) => { let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()); self.edit(|s| { let n: usize = v.iter().map(|k| s.unlock(*k, now)).sum(); format!("{} in the save.", plural(n, "item unlocked", "items unlocked")) }) }
         Act::Restore(n) => { if game_open() { return self.say("Save", "Close the game before restoring.") } let r = if save_dir().join("SaveProperty").is_file() { savegame::backup(&save_dir(), &backup_dir(), &stamp()).map(|_| ()) } else { Ok(()) }.and_then(|_| savegame::restore(&backup_dir().join(&n), &save_dir())); self.load_save(); match r { Ok(()) => self.say("Done", format!("The save is back to {n}.")), Err(e) => self.say("Save", e) } }
-        Act::Open(p) => { let r = if p.is_dir() { Command::new("explorer").arg(p).spawn() } else { Command::new("notepad").arg(p).spawn() }; if let Err(e) = r { self.say("Files", e.to_string()) } }
-        Act::TestPad => { let r = std::env::current_exe().and_then(|e| Command::new(e).arg("--controllers").creation_flags(0x10).spawn()); if let Err(e) = r { self.say("Controls", e.to_string()) } }
+        Act::Open(p) => { if let Err(e) = shell::open(&p) { self.say("Files", e.to_string()) } }
+        Act::TestPad => { if let Err(e) = shell::test_pads(self) { self.say("Controls", e.to_string()) } }
         Act::DropCache => { if game_open() { return self.say("Cache", "Close the game first.") } let mut bad = 0; if let Ok(r) = std::fs::read_dir(home().join("cache")) { for e in r.flatten() { let p = e.path(); if matches!(p.extension().and_then(|x| x.to_str()), Some("pcm" | "tmp")) || p.ends_with("shaders.bin") { bad += std::fs::remove_file(p).is_err() as u32 } } } if bad == 0 { self.say("Done", "The cache was cleared.") } else { self.say("Cache", format!("{bad} files could not be deleted.")) } }
     } }
     fn game_folder(&mut self, p: &Path) {
@@ -183,37 +177,22 @@ const RES: [(&str, &str); 4] = [("1", "720p (original)"), ("1.5", "1080p"), ("2"
 static mut APP: Option<App> = None;
 /// The window has one thread; this is only borrowed between messages (`DO` and the folder dialog run with nothing borrowed).
 unsafe fn app() -> Option<&'static mut App> { (*std::ptr::addr_of_mut!(APP)).as_mut() }
-unsafe fn redraw(h: W) {
+unsafe fn redraw(h: usize) {
     let Some(a) = app() else { return }; if let Some(r) = { let mut w = a.work.lock().unwrap(); w.end.take() } { a.ready = setup::ready(&home().join("gen")); match r { Ok(()) => if !std::mem::take(&mut a.quiet) { a.say("Done", "The game was recompiled on this computer.") }, Err(e) => a.say("Recompile", e) } }
-    a.draw(); let fresh = a.ui.io.click || !a.ui.io.text.is_empty() || a.ui.io.key.is_some(); a.ui.io.click = false; a.ui.io.text.clear(); a.ui.io.key = None; if fresh { a.draw() } if a.todo.is_some() { PostMessageW(h, DO, 0, 0); }
-    let d = GetDC(h); a.ui.show(d); ReleaseDC(h, d);
+    let fresh = a.ui.io.click || !a.ui.io.text.is_empty() || a.ui.io.key.is_some(); a.draw(); a.ui.io.click = false; a.ui.io.text.clear(); a.ui.io.key = None; if fresh { a.draw() } if a.todo.is_some() { post(h, DO, 0); }
+    shell::paint(h, &a.ui);
 }
-unsafe extern "system" fn wndproc(h: W, m: u32, w: usize, l: isize) -> isize {
-    let at = |a: &mut App| a.ui.io.mouse = ((l as u16 as i16) as f32 / a.ui.k, ((l >> 16) as u16 as i16) as f32 / a.ui.k);
-    match m {
-        0x0F => { ValidateRect(h, 0); redraw(h) } 0x14 => return 1,
-        0x200 => { if let Some(a) = app() { at(a) } redraw(h) } 0x201 | 0x203 => { SetCapture(h); if let Some(a) = app() { at(a); a.ui.io.click = true; a.ui.io.held = true } redraw(h) } 0x202 => { ReleaseCapture(); if let Some(a) = app() { at(a); a.ui.io.held = false } redraw(h) }
-        0x102 => { if let Some(a) = app() { if let Some(c) = char::from_u32(w as u32) { a.ui.io.text.push(c) } } redraw(h) }
-        0x100 | 0x104 if app().is_some_and(|a| matches!(a.modal, Modal::Key(_))) => { if let Some(a) = app() { a.ui.io.key = Some(w as i32) } redraw(h); let mut x = [0u64; 6]; eat(&mut x, h) }
-        REFRESH => redraw(h), 0x113 => if app().is_some_and(|a| a.page == 0 && a.ready) { redraw(h) },
-        DO => { let Some(t) = app().and_then(|a| a.todo.take()) else { return 0 }; if t == Act::PickGame { let p = ui::pick_folder(h, "Choose the folder with exefs and romfs"); if let (Some(p), Some(a)) = (p, app()) { a.game_folder(&p) } } else if let Some(a) = app() { a.act(t) } redraw(h) }
-        ENDED => { let Some(a) = app() else { return 0 }; if w == 0 && !a.cfg.on("return") { PostQuitMessage(0); return 0 } a.load_save(); ShowWindow(h, 5); SetForegroundWindow(h);
-            if w != 0 { let s = std::fs::read(log_file()).unwrap_or_default(); let s = String::from_utf8_lossy(&s); let last = s.lines().rev().find(|l| ["error:", "fault", "exception", "Abort", "unavailable"].iter().any(|k| l.contains(k))).unwrap_or("").trim().chars().take(160).collect::<String>(); a.say("The game closed with an error", format!("Code {}. {last}\nThe full log is in System, View log.", w as u32 as i32)) } redraw(h) }
-        0x10 => { if app().is_some_and(|a| a.work.lock().unwrap().busy) { return 0 } PostQuitMessage(0) }
-        _ => return DefWindowProcW(h, m, w, l) } 0
+/// `DO`: what the last pass asked for.
+unsafe fn act(h: usize) { let Some(t) = app().and_then(|a| a.todo.take()) else { return }; if t == Act::PickGame { shell::pick(h) } else if let Some(a) = app() { a.act(t) } redraw(h) }
+/// `ENDED`: the game closed with this code. True when the launcher should close too.
+unsafe fn ended(h: usize, code: usize) -> bool {
+    let Some(a) = app() else { return false }; if code == 0 && !a.cfg.on("return") { return true } a.load_save(); shell::show(h);
+    if code != 0 { let s = std::fs::read(log_file()).unwrap_or_default(); let s = String::from_utf8_lossy(&s); let last = s.lines().rev().find(|l| ["error:", "fault", "exception", "Abort", "unavailable"].iter().any(|k| l.contains(k))).unwrap_or("").trim().chars().take(160).collect::<String>(); a.say("The game closed with an error", format!("Code {}. {last}\nThe full log is in System, View log.", code as u32 as i32)) } redraw(h); false
 }
-/// Drops the characters of a key that was just captured.
-unsafe fn eat(x: &mut [u64; 6], h: W) { #[link(name = "user32")] extern "system" { fn PeekMessageW(m: *mut [u64; 6], h: W, a: u32, b: u32, r: u32) -> i32; } while PeekMessageW(x, h, 0x102, 0x102, 1) != 0 {} }
-
-pub fn run() { unsafe {
-    let cls = wide(CLASS); let old = FindWindowW(cls.as_ptr(), std::ptr::null()); if old != 0 && std::env::var_os("GC_SAVE").is_none() { ShowWindow(old, 5); SetForegroundWindow(old); return }
-    let d = GetDC(0); let dpi = GetDeviceCaps(d, 88) as f32 / 96.0; ReleaseDC(0, d); let (sw, sh) = (GetSystemMetrics(0) as f32, GetSystemMetrics(1) as f32); let k = dpi.min(sw * 0.96 / SIZE.0).min(sh * 0.88 / SIZE.1);
-    if let Some(p) = std::env::var_os("GC_PAGES") { return shots(Path::new(&p)) }
-    let inst = GetModuleHandleW(std::ptr::null()); RegisterClassW(&WndClass { style: 3, proc_: wndproc, a: 0, b: 0, inst, icon: LoadIconW(inst, 1), cursor: LoadCursorW(0, 32512), brush: 0, menu: std::ptr::null(), name: cls.as_ptr() });
-    let mut r = [0, 0, (SIZE.0 * k) as i32, (SIZE.1 * k) as i32]; let st = 0x00CA0000; AdjustWindowRect(&mut r, st, 0); let (w, h) = (r[2] - r[0], r[3] - r[1]);
-    let mut a = App::new(k); if a.check.ok && setup::stale(&home().join("gen")) { a.todo = Some(Act::Recompile); a.quiet = true } let hwnd = CreateWindowExW(0, cls.as_ptr(), wide("WWP Recomp").as_ptr(), st, ((sw as i32 - w) / 2).max(0), ((sh as i32 - h) / 2).max(0), w, h, 0, 0, inst, 0); a.hwnd = hwnd; *std::ptr::addr_of_mut!(APP) = Some(a);
-    ShowWindow(hwnd, 5); SetForegroundWindow(hwnd); SetTimer(hwnd, 1, 1000, 0); let mut m = [0u64; 6]; while GetMessageW(&mut m, 0, 0, 0) > 0 { TranslateMessage(&m); DispatchMessageW(&m); }
-} }
+fn busy() -> bool { unsafe { app() }.is_some_and(|a| a.work.lock().unwrap().busy) }
+/// The contents for a window opened at scale `k`. After an update of the program, the game is recompiled without asking.
+unsafe fn begin(k: f32) -> App { let mut a = App::new(k); if a.check.ok && setup::stale(&home().join("gen")) { a.todo = Some(Act::Recompile); a.quiet = true } a }
+pub fn run() { unsafe { if let Some(p) = std::env::var_os("GC_PAGES") { return shots(Path::new(&p)) } shell::run() } }
 /// GC_PAGES=folder: draws every page into PNG files, without a window (to check the layout).
 unsafe fn shots(d: &Path) {
     let _ = std::fs::create_dir_all(d); let mut a = App::new(1.0); a.ui.io.mouse = (-1.0, -1.0);

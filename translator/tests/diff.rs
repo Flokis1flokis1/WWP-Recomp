@@ -2,7 +2,9 @@
 //! compares with (a) an independent integer model, (b) the interpreter for FP/NEON.
 use a64::{interp, Ctx};
 use translator::Emit;
-extern "system" { fn VirtualAlloc(a: usize, s: usize, t: u32, p: u32) -> *mut u8; }
+/// Memory that can be written and executed.
+#[cfg(windows)] unsafe fn memory(n: usize) -> *mut u8 { extern "system" { fn VirtualAlloc(a: usize, s: usize, t: u32, p: u32) -> *mut u8; } VirtualAlloc(0, n, 0x3000, 0x40) }
+#[cfg(not(windows))] unsafe fn memory(n: usize) -> *mut u8 { extern "C" { fn mmap(a: usize, n: usize, p: i32, f: i32, fd: i32, o: i64) -> *mut u8; } let p = mmap(0, n, 7, 0x22, -1, 0); assert!(p as isize != -1); p }
 extern "win64" fn ext(_: *mut Ctx, _: u64) -> u64 { 0 }
 extern "win64" fn fallback(c: *mut Ctx, w: u32, _: u32) { unsafe { assert!(interp::exec(&mut *c, w), "{w:08x}") } }
 struct Rng(u64);
@@ -14,7 +16,7 @@ struct Jit { code: *mut u8, table: Vec<u32>, e: Emit, base: u64 }
 impl Jit {
     fn new(words: &[u32]) -> Jit { unsafe {
         let mut e = Emit::new(); let table = e.module(words, 0, &Default::default());
-        let code = VirtualAlloc(0, e.b.len(), 0x3000, 0x40); std::ptr::copy_nonoverlapping(e.b.as_ptr(), code, e.b.len());
+        let code = memory(e.b.len()); std::ptr::copy_nonoverlapping(e.b.as_ptr(), code, e.b.len());
         Jit { code, table, e, base: 0x10_0000_0000 }
     } }
     fn run(&self, c: &mut Ctx, idx: usize) { unsafe {
