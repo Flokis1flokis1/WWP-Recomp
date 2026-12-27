@@ -1,7 +1,7 @@
 //! WWP Recomp: translates the user's own copy of the game (`setup`), then is its launcher (`launcher`) and runs it.
 //! Nothing of the game is in this program: the translated code is read from `gen/`, the data from the dump.
 #![windows_subsystem = "windows"]
-mod audio; mod config; mod gl; mod hle; mod input; mod joycon; mod kernel; mod launcher; mod lazy; mod nvn; mod pcm; mod perf; mod prof; mod render; mod savegame; mod setup; mod sound; mod ui; mod win;
+mod ahead; mod audio; mod config; mod gl; mod hle; mod input; mod joycon; mod kernel; mod launcher; mod lazy; mod nvn; mod pcm; mod perf; mod prof; mod render; mod savegame; mod setup; mod sound; mod ui; mod win;
 use a64::{interp, nso::Nso, Ctx};
 use std::{path::{Path, PathBuf}, sync::OnceLock};
 
@@ -175,7 +175,7 @@ fn play(root: PathBuf, limit: Option<u64>) {
     // The project folder is looked up from the .exe, so it can be moved. GC_SAVE points tests at another save folder.
     let home = home();
     let save = std::env::var_os("GC_SAVE").map(PathBuf::from).unwrap_or_else(|| home.join("save"));
-    kernel::uptime(); if GEN.set(open_gen(&home.join("gen")).unwrap_or_else(|e| die(&e))).is_err() { unreachable!() }
+    kernel::uptime(); ahead::start(); if GEN.set(open_gen(&home.join("gen")).unwrap_or_else(|e| die(&e))).is_err() { unreachable!() }
     if WORLD.set(load(root, save)).is_err() { unreachable!() }
     unsafe { win::AddVectoredExceptionHandler(1, on_fault); }
     let n = world().hooks.iter().filter(|h| h.1.is_some()).count();

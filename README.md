@@ -102,12 +102,13 @@ It creates `WWP Recomp.exe` in the project folder. There are no external depende
   - The game's side: `kernel.rs` (system calls), `hle.rs` (files, account, controllers, audio), `nvn.rs` (records the video commands),
     `render.rs` (runs them on OpenGL 4.5, converts textures), `gl.rs` (window and OpenGL functions), `input.rs` (keyboard and gamepads),
     `joycon.rs` (Joy-Cons), `audio.rs` (voices and mixing), `sound.rs` (WASAPI output), `pcm.rs` (cache of decoded sounds),
-    `perf.rs` (frame times), `lazy.rs` (large files that were already read leave the RAM, and come back from the disk by themselves if used).
+    `perf.rs` (frame times), `lazy.rs` (large files that were already read leave the RAM, and come back from the disk by themselves if used),
+    `ahead.rs` (reads in advance the files that the previous start used).
   - The launcher: `launcher.rs` (pages), `ui.rs` (drawing), `config.rs` (settings), `setup.rs` (checks and recompiles),
     `savegame.rs` (edits the save).
 - `hooks.txt`: SDK functions (and one of the game, by address) replaced by the runtime.
-- `cache/` (created by the program): decoded sounds (about 270 MB, up to 1 GB) and `shaders.bin`, the video programs already seen, which are
-  prepared during the start.
+- `cache/` (created by the program): decoded sounds (about 270 MB, up to 1 GB), `shaders.bin`, the video programs already seen, which are
+  prepared during the start, and `start.txt`, the files that the start uses.
 
 ## Diagnostics
 
@@ -123,7 +124,7 @@ Environment variables, mostly for development:
 - `GC_PERF=file.csv`: time of each frame. `GC_PROF=N`: profile of the game's thread N. `GC_TRACE=name`: logs who calls that SDK function.
 - `GC_GLDEBUG=1`: driver messages. `GC_GLSL=folder`: saves the translated shaders. `GC_LIST=1`: lists the commands of a replay.
 - `GC_WAV=file.wav`: records everything that is played.
-- `GC_CACHE=0`: decodes the sounds without the cache. `GC_LAZY=0`: turns off the memory saving.
+- `GC_CACHE=0`: decodes the sounds without the cache. `GC_LAZY=0`: turns off the memory saving. `GC_AHEAD=0`: does not read files in advance.
 - `GC_PAGES=folder`: draws every page of the launcher to PNG files.
 
 What is missing in the video shows up in the log as `render:` or `nvn: command ... ignored`.

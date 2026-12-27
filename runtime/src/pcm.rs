@@ -42,7 +42,7 @@ pub unsafe fn decode(c: &mut Ctx) {
     let (this, bytes, samples, src, len) = (c.x[0], c.x[1], c.x[2], c.x[3], c.x[4]);
     // Everything loaded up to the opening screens, then only voice lines (each one froze the picture for 15-40 ms): songs would fill the disk.
     let file = if len == 0 || nvn::frames() > 600 && len > VOICE { None } else { dir().map(|d| d.join(format!("{:032x}.pcm", hash(std::slice::from_raw_parts(src as *const u8, len as usize), c.x[6] as u32)))) };
-    if let Some(f) = file.as_ref().and_then(|f| fs::read(f).ok()) { if let Some((n, d)) = parse(&f) {
+    if let Some(f) = file.as_ref().and_then(|f| fs::read(f).ok()) { if let Some((n, d)) = parse(&f) { crate::ahead::used(file.as_ref().unwrap());
         let p = crate::sdk(c, "_ZN2nn4lmem19AllocateFromExpHeapEPNS0_6detail8HeapHeadEmi", &[*((this + 0x3e8) as *const u64), d.len() as u64, 64]);
         if p != 0 {
             std::ptr::copy_nonoverlapping(d.as_ptr(), p as *mut u8, d.len());

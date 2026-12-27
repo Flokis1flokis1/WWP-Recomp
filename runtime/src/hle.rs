@@ -29,6 +29,7 @@ unsafe fn mount_save(c: &mut Ctx) { let p = world().save.clone(); let _ = fs::cr
 unsafe fn open_file(c: &mut Ctx) {
     let p = cs(c.x[1]); let write = c.x[2] & 2 != 0;
     let f = if write { resolve_w(&p) } else { resolve(&p) }.filter(|p| p.is_file()).and_then(|p| Some((File::options().read(true).write(write).open(&p).ok()?, !write && p.starts_with(&world().game))));
+    if let (Some((_, true)), Some(p)) = (&f, resolve(&p)) { crate::ahead::used(&p) }
     static SEEN: Mutex<Vec<String>> = Mutex::new(vec![]); { let mut g = SEEN.lock().unwrap(); if !g.contains(&p) { log!("fs: open {p}{}", if f.is_some() { "" } else { " -> not found" }); g.push(p) } }
     c.x[0] = match f { None => NOT_FOUND, Some(f) => { let mut g = FS.lock().unwrap(); g.files.push(Some(f)); w64(c.x[0], g.files.len() as u64); 0 } }
 }
