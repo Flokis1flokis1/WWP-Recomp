@@ -19,7 +19,7 @@ dependencies = [
 
 [[package]]
 name = "wwp-recomp"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "a64",
  "shader",
