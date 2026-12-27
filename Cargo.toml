@@ -1,0 +1,20 @@
+[workspace]
+members = ["a64", "translator", "runtime", "shader"]
+default-members = ["a64", "translator", "shader"]
+resolver = "2"
+
+[profile.dev]
+opt-level = 1
+panic = "abort"
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = true
+panic = "abort"
+
+# Guest arithmetic wraps by definition.
+[profile.dev.package.a64]
+overflow-checks = false
+[profile.test.package.a64]
+overflow-checks = false

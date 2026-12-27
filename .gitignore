@@ -1,0 +1,32 @@
+# Allow list: nothing enters the repository unless it is named here.
+# So the game, its translation (gen/), the cache, the saves and the .exe can never be committed.
+/*
+!/.gitignore
+!/.gitattributes
+!/README.md
+!/Cargo.toml
+!/Cargo.lock
+!/build.sh
+!/run.sh
+!/build.cmd
+!/LICENSE
+!/.github/
+/.github/*
+!/.github/workflows/
+!/hooks.txt
+!/a64/
+!/translator/
+!/shader/
+!/runtime/
+/a64/*
+/translator/*
+/shader/*
+/runtime/*
+!/*/Cargo.toml
+!/runtime/build.rs
+!/*/src/
+!/translator/tests/
+/*/src/*
+/translator/tests/*
+!/*/src/*.rs
+!/translator/tests/*.rs

@@ -1,0 +1,8 @@
+[package]
+name = "wwp-recomp"
+version = "1.0.0"
+edition = "2021"
+[dependencies]
+a64 = { path = "../a64" }
+shader = { path = "../shader" }
+translator = { path = "../translator" }
